@@ -247,7 +247,8 @@ pn7160_i2c:
           id(nfc_report_id) = ha_id.empty() ? x : ha_id;
       - if:
           condition:
-            lambda: 'return id(nfc_scan_action) >= 0 && id(nfc_scan_action) <= 3;'
+            # Real unsupported tags still report, so the arm guard sees them
+            lambda: 'int a = id(nfc_scan_action); return (a >= 0 && a <= 3) || (a == 4 && !id(nfc_random_uid));'
           then:
             - script.execute: dismiss_first_boot
             - lambda: |-
@@ -362,6 +363,14 @@ pn7160_i2c:
                 id: nfc_event
                 event_type: !lambda 'return id(nfc_task_kind_done) == 1 ? std::string("write_failed") : (id(nfc_task_kind_done) == 2 ? std::string("clean_failed") : std::string("format_failed"));'
             - script.execute: feedback_fail
+            # This UID also opened the phone session
+            - if:
+                condition:
+                  lambda: 'return id(nfc_random_uid);'
+                then:
+                  - event.trigger:
+                      id: nfc_event
+                      event_type: phone_detected
       # A phone arrived: one event per presence, no feedback
       - if:
           condition:
@@ -376,8 +385,6 @@ pn7160_i2c:
       - lambda: |-
           id(nfc_last_activity) = millis();
           id(nfc_wd_armed) = true;
-          // A phone still answering keeps its session open
-          if (id(nfc_rnd_session) && x.size() == 11 && x.rfind("08-", 0) == 0) id(nfc_rnd_last_ms) = millis();
       # A tag consumed by a write/clean/format never reported present
       - if:
           condition:
@@ -1257,11 +1264,24 @@ script:
   # Restore the tag TTL after a verify purge
   - id: nfc_purge_stop
     then:
-      - lambda: |-
-          if (id(nfc_purging)) {
-            id(nfc_purging) = false;
-            id(nfcc).set_tag_ttl(1000);
-          }
+      - if:
+          condition:
+            lambda: 'return id(nfc_purging);'
+          then:
+            - lambda: |-
+                id(nfc_purging) = false;
+                id(nfcc).set_tag_ttl(1000);
+            # Purged tag never came back; report its removal
+            - if:
+                condition:
+                  binary_sensor.is_on: tag_present
+                then:
+                  - binary_sensor.template.publish:
+                      id: tag_present
+                      state: false
+                  - event.trigger:
+                      id: nfc_event
+                      event_type: tag_removed
 
   # Show the normalized URL; deferred so the raw save finishes first
   - id: url_display_fix
