@@ -371,7 +371,7 @@ pn7160_i2c:
                   - event.trigger:
                       id: nfc_event
                       event_type: phone_detected
-      # A phone arrived: one event per presence, no feedback
+      # A phone arrived: one event and one cue per presence
       - if:
           condition:
             lambda: 'return id(nfc_scan_action) == 5;'
@@ -380,6 +380,17 @@ pn7160_i2c:
             - event.trigger:
                 id: nfc_event
                 event_type: phone_detected
+            - script.execute:
+                id: led_flash
+                r: 160
+                g: 0
+                b: 255
+                count: 1
+                on_ms: 400
+                off_ms: 50
+            - script.execute:
+                id: buzzer_play
+                song: "phone:d=16,o=5,b=200:a"
   on_tag_removed:
     then:
       - lambda: |-
@@ -902,12 +913,12 @@ light:
 # can stop reporting tags until reboot. Restarting discovery is cheap and
 # only toggles polling; it never rewrites NFCC configuration.
 interval:
-  # Close the phone session after 3s without its UIDs
+  # Close the phone session after 5s without its UIDs
   - interval: 250ms
     then:
       - if:
           condition:
-            lambda: 'return id(nfc_rnd_session) && millis() - id(nfc_rnd_last_ms) > 3000;'
+            lambda: 'return id(nfc_rnd_session) && millis() - id(nfc_rnd_last_ms) > 5000;'
           then:
             - lambda: |-
                 ESP_LOGI("nfc", "Phone left the reader (%u random UIDs ignored)", (unsigned) id(nfc_rnd_count));
