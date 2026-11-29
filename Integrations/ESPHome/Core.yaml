@@ -104,7 +104,22 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
-  # User's Tag Polling choice; emulation pauses polling regardless
+  # Reader paused so a phone can read the emulated tag
+  - id: nfc_emu_pause
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # This phone session already had its pause
+  - id: nfc_emu_served
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # A phone read the emulated tag during the pause
+  - id: nfc_emu_read
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  # User's Tag Polling choice; a phone pause overrides it briefly
   - id: nfc_poll_wanted
     type: bool
     restore_value: yes
@@ -187,7 +202,7 @@ pn7160_i2c:
           // The purged resting tag is back; stop purging
           if (id(nfc_purging)) {
             id(nfc_purging) = false;
-            id(nfcc).set_tag_ttl(1000);
+            id(nfcc).set_tag_ttl(id(nfcc).tag_emulation_enabled() ? 2000 : 1000);
           }
           // Phones (HCE) show a new random 08- UID on every poll
           bool random_uid = !tag.has_ndef_message() && x.size() == 11 && x.rfind("08-", 0) == 0;
@@ -380,17 +395,28 @@ pn7160_i2c:
             - event.trigger:
                 id: nfc_event
                 event_type: phone_detected
-            - script.execute:
-                id: led_flash
-                r: 160
-                g: 0
-                b: 255
-                count: 1
-                on_ms: 400
-                off_ms: 50
-            - script.execute:
-                id: buzzer_play
-                song: "phone:d=16,o=5,b=200:a"
+            # While emulating, the emulated read gives the cue
+            - if:
+                condition:
+                  lambda: 'return !id(nfcc).tag_emulation_enabled();'
+                then:
+                  - script.execute:
+                      id: led_flash
+                      r: 160
+                      g: 0
+                      b: 255
+                      count: 1
+                      on_ms: 400
+                      off_ms: 50
+                  - script.execute:
+                      id: buzzer_play
+                      song: "phone:d=16,o=5,b=200:a"
+      # Emulating: pause the reader once per phone so it reads us
+      - if:
+          condition:
+            lambda: 'return id(nfc_random_uid) && id(nfcc).tag_emulation_enabled() && !id(nfc_emu_served);'
+          then:
+            - script.execute: emu_phone_pause
   on_tag_removed:
     then:
       - lambda: |-
@@ -423,7 +449,9 @@ pn7160_i2c:
       # A phone may read the emulated NDEF file several times per tap
       - if:
           condition:
-            lambda: 'return (millis() - id(nfc_emu_last_ms)) > 1500;'
+            lambda: |-
+              id(nfc_emu_read) = true;
+              return (millis() - id(nfc_emu_last_ms)) > 1500;
           then:
             - lambda: |-
                 id(nfc_emu_last_ms) = millis();
@@ -518,10 +546,14 @@ switch:
             lambda: 'return id(nfcc).tag_emulation_enabled();'
           then:
             - tag.emulation_off: nfcc
-            - lambda: 'ESP_LOGI("nfc_emu", "Emulation off; reader resumed");'
+            - lambda: 'ESP_LOGI("nfc_emu", "Emulation off");'
             - text_sensor.template.publish:
                 id: nfc_last_result
-                state: "Emulation off: reader resumed"
+                state: "Emulation off"
+      - script.stop: emu_phone_pause
+      - lambda: |-
+          id(nfc_emu_pause) = false;
+          id(nfc_emu_served) = false;
       - script.execute: apply_polling
 
   - platform: template
@@ -530,7 +562,7 @@ switch:
     icon: mdi:nfc-search-variant
     entity_category: config
     disabled_by_default: true
-    # nfc_poll_wanted holds the choice; shows off while emulating
+    # nfc_poll_wanted holds the choice; off during a phone pause
     restore_mode: DISABLED
     lambda: 'return id(nfcc).polling_enabled();'
     turn_on_action:
@@ -773,7 +805,7 @@ binary_sensor:
     icon: mdi:cellphone-nfc
     lambda: 'return id(nfc_rnd_session);'
 
-  # Software state: emulating with the reader paused
+  # Reader paused right now for a phone to read us
   - platform: template
     name: "Emulation Active"
     id: emulation_active
@@ -918,12 +950,13 @@ interval:
     then:
       - if:
           condition:
-            lambda: 'return id(nfc_rnd_session) && millis() - id(nfc_rnd_last_ms) > 5000;'
+            lambda: 'return id(nfc_rnd_session) && !id(nfc_emu_pause) && millis() - id(nfc_rnd_last_ms) > 5000;'
           then:
             - lambda: |-
                 ESP_LOGI("nfc", "Phone left the reader (%u random UIDs ignored)", (unsigned) id(nfc_rnd_count));
                 id(nfc_rnd_session) = false;
                 id(nfc_rnd_count) = 0;
+                id(nfc_emu_served) = false;
 
   - interval: 1s
     then:
@@ -964,7 +997,7 @@ script:
             lambda: |-
               const auto &type = id(last_tag_type).state;
               bool odd_tag = id(tag_present).state && type != nfc::NFC_FORUM_TYPE_2 && type != nfc::MIFARE_CLASSIC;
-              return id(nfcc).tag_emulation_enabled() || id(nfc_rnd_session) || odd_tag;
+              return id(nfc_rnd_session) || odd_tag;
           then:
             - tag.set_read_mode: nfcc
             - lambda: |-
@@ -977,7 +1010,6 @@ script:
                 id: nfc_last_result
                 state: !lambda |-
                   std::string name = task == 1 ? "Write" : (task == 2 ? "Clean" : "Format");
-                  if (id(nfcc).tag_emulation_enabled()) return name + " refused: turn off Card Emulation first";
                   if (id(nfc_rnd_session)) return name + " refused: remove the phone and present an NFC tag";
                   return name + " refused: tag on reader is not NTAG/Ultralight or Mifare Classic";
             - event.trigger:
@@ -1245,32 +1277,50 @@ script:
                 id: nfc_last_result
                 state: "Emulation off: Emulation URL is empty"
           else:
-            # An armed write/clean/format cannot run while emulating
-            - if:
-                condition:
-                  lambda: 'return id(nfc_task_kind) != 0 || id(nfcc).is_writing();'
-                then:
-                  - script.execute: nfc_cancel
             - lambda: |-
                 std::string url = id(nfc_url_norm)(id(emulation_url).state);
                 bool aar = id(ha_app_record).state && url.rfind(nfc::HA_TAG_ID_PREFIX, 0) == 0;
                 id(nfcc).set_tag_emulation_message(url, aar);
-                ESP_LOGI("nfc_emu", "Emulating %s; reader paused (listen only)", url.c_str());
+                ESP_LOGI("nfc_emu", "Emulating %s; tags are still read", url.c_str());
             - tag.emulation_on: nfcc
             - script.execute: apply_polling
             - text_sensor.template.publish:
                 id: nfc_last_result
-                state: !lambda 'return id(nfcc).tag_emulation_enabled() ? std::string("Emulating: tap an unlocked phone (reader paused)") : std::string("Emulation failed to start");'
+                state: !lambda 'return id(nfcc).tag_emulation_enabled() ? std::string("Emulating: tap an unlocked phone") : std::string("Emulation failed to start");'
 
-  # A polling field makes phones act as cards; emulation is listen-only
+  # Poll unless the user turned it off or a phone is reading us
   - id: apply_polling
     then:
       - lambda: |-
-          if (id(nfc_poll_wanted) && !id(nfcc).tag_emulation_enabled()) {
+          if (id(nfc_poll_wanted) && !id(nfc_emu_pause)) {
             if (!id(nfcc).polling_enabled()) id(nfcc).set_polling_on();
           } else if (id(nfcc).polling_enabled()) {
             id(nfcc).set_polling_off();
           }
+          // Read+emulate discovery cycles take 760ms
+          if (!id(nfc_purging)) id(nfcc).set_tag_ttl(id(nfcc).tag_emulation_enabled() ? 2000 : 1000);
+
+  # A polling field keeps a phone in card mode; go quiet so it reads us
+  - id: emu_phone_pause
+    mode: single
+    then:
+      - lambda: |-
+          id(nfc_emu_served) = true;
+          id(nfc_emu_pause) = true;
+          id(nfc_emu_read) = false;
+          ESP_LOGI("nfc_emu", "Phone detected; reader paused so it can read the emulated tag");
+      - script.execute: apply_polling
+      - wait_until:
+          condition:
+            lambda: 'return id(nfc_emu_read);'
+          timeout: 5s
+      # Let the phone finish its reads
+      - delay: 500ms
+      - lambda: |-
+          id(nfc_emu_pause) = false;
+          id(nfc_rnd_last_ms) = millis();
+          ESP_LOGI("nfc_emu", "Reader resumed (%s)", id(nfc_emu_read) ? "phone read the tag" : "phone did not read within 5s");
+      - script.execute: apply_polling
 
   # Restore the tag TTL after a verify purge
   - id: nfc_purge_stop
@@ -1281,7 +1331,7 @@ script:
           then:
             - lambda: |-
                 id(nfc_purging) = false;
-                id(nfcc).set_tag_ttl(1000);
+                id(nfcc).set_tag_ttl(id(nfcc).tag_emulation_enabled() ? 2000 : 1000);
             # Purged tag never came back; report its removal
             - if:
                 condition:
