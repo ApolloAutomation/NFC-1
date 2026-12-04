@@ -23,6 +23,13 @@ esphome:
         - text_sensor.template.publish:
             id: apollo_firmware_version
             state: "${version}"
+    # Empty text boxes show blank in HA, not "unknown"
+    - priority: -100
+      then:
+        - lambda: |-
+            for (auto *t : {id(new_tag_id), id(write_url), id(emulation_url)}) {
+              if (!t->has_state()) t->publish_state("");
+            }
     # Point update entity at selected manifest
     - priority: -100
       then:

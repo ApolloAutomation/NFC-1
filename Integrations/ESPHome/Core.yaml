@@ -1,5 +1,5 @@
 substitutions:
-  version: "26.12.3.1"
+  version: "26.12.4.1"
 
 esp32:
   board: esp32-c6-devkitm-1
@@ -198,6 +198,29 @@ globals:
         if (!scheme) return "https://" + s;
         return lower + s.substr(c);
       }
+  # Readable HA tag ID: lowercase, dashes, max 48 chars
+  - id: nfc_tag_slug
+    type: std::function<std::string(std::string)>
+    restore_value: no
+    initial_value: |-
+      [](std::string s) -> std::string {
+        std::string out;
+        for (char c : s) {
+          if (c >= 'A' && c <= 'Z') c = c - 'A' + 'a';
+          bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+          if (ok) out += c;
+          else if (!out.empty() && out.back() != '-') out += '-';
+        }
+        while (!out.empty() && out.back() == '-') out.pop_back();
+        if (out.size() > 48) out.resize(48);
+        while (!out.empty() && out.back() == '-') out.pop_back();
+        return out;
+      }
+  # Tag URL written from New Tag ID; cleared once verified
+  - id: nfc_tag_id_payload
+    type: std::string
+    restore_value: no
+    initial_value: '""'
   - id: nfc_emu_last_ms
     type: uint32_t
     restore_value: no
@@ -373,6 +396,19 @@ pn7160_i2c:
                   - event.trigger:
                       id: nfc_event
                       event_type: write_verified
+                  # Named tag written; empty the box if unchanged
+                  - if:
+                      condition:
+                        lambda: 'return !id(nfc_tag_id_payload).empty() && id(nfc_tag_id_payload) == id(nfc_expected);'
+                      then:
+                        - if:
+                            condition:
+                              lambda: 'return std::string(nfc::HA_TAG_ID_PREFIX) + id(nfc_tag_slug)(id(new_tag_id).state) == id(nfc_tag_id_payload);'
+                            then:
+                              - text.set:
+                                  id: new_tag_id
+                                  value: ""
+                        - lambda: 'id(nfc_tag_id_payload).clear();'
                 else:
                   - text_sensor.template.publish:
                       id: nfc_last_result
@@ -664,10 +700,31 @@ button:
     id: write_ha_tag_button
     icon: mdi:home-assistant
     on_press:
-      - script.execute:
-          id: nfc_write
-          payload: !lambda 'return nfc::get_random_ha_tag_ndef();'
-          is_text: false
+      - lambda: |-
+          std::string slug = id(nfc_tag_slug)(id(new_tag_id).state);
+          id(nfc_tag_id_payload) = slug.empty() ? std::string() : std::string(nfc::HA_TAG_ID_PREFIX) + slug;
+      # Typed text with no usable characters: refuse, not random
+      - if:
+          condition:
+            lambda: |-
+              const auto &t = id(new_tag_id).state;
+              return id(nfc_tag_id_payload).empty() && t.find_first_not_of(" \t\r\n") != std::string::npos;
+          then:
+            - text_sensor.template.publish:
+                id: nfc_last_result
+                state: "Write refused: New Tag ID needs letters a-z or numbers"
+            - event.trigger:
+                id: nfc_event
+                event_type: write_failed
+            - script.execute: feedback_fail
+          else:
+            - script.execute:
+                id: nfc_write
+                # New Tag ID if set, else a random ID
+                payload: !lambda |-
+                  if (!id(nfc_tag_id_payload).empty()) return id(nfc_tag_id_payload);
+                  return nfc::get_random_ha_tag_ndef();
+                is_text: false
 
   - platform: template
     name: "Clean Tag"
@@ -786,6 +843,25 @@ select:
                       task: 3
 
 text:
+  # Optional ID for Write New HA Tag; "Front Door" -> front-door
+  - platform: template
+    name: "New Tag ID"
+    id: new_tag_id
+    icon: mdi:tag-text-outline
+    mode: text
+    optimistic: true
+    restore_value: true
+    max_length: 48
+    initial_value: ""
+    on_value:
+      - if:
+          condition:
+            lambda: 'std::string t = id(nfc_tag_slug)(x); return !t.empty() && t != x;'
+          then:
+            - script.execute:
+                id: url_display_fix
+                which: 2
+
   # 120 chars keeps a URI record inside NTAG213's 144 B user memory
   # Controls, beside Write URL Tag; not used by Card Emulation
   - platform: template
@@ -1467,7 +1543,7 @@ script:
                       id: nfc_event
                       event_type: tag_removed
 
-  # Show the normalized URL; deferred so the raw save finishes first
+  # Show the normalized URL or tag ID after the raw save
   - id: url_display_fix
     mode: queued
     parameters:
@@ -1481,10 +1557,20 @@ script:
             - text.set:
                 id: write_url
                 value: !lambda 'return id(nfc_url_norm)(id(write_url).state);'
-          else:
+      - if:
+          condition:
+            lambda: 'return which == 1;'
+          then:
             - text.set:
                 id: emulation_url
                 value: !lambda 'return id(nfc_url_norm)(id(emulation_url).state);'
+      - if:
+          condition:
+            lambda: 'return which == 2;'
+          then:
+            - text.set:
+                id: new_tag_id
+                value: !lambda 'return id(nfc_tag_slug)(id(new_tag_id).state);'
 
   # ---------- Feedback primitives ----------
   - id: buzzer_play
