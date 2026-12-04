@@ -253,7 +253,7 @@ pn7160_i2c:
           // The purged resting tag is back; stop purging
           if (id(nfc_purging) && !random_uid) {
             id(nfc_purging) = false;
-            id(nfcc).set_tag_ttl(id(nfc_emu_grace) ? (id(nfc_listen_held)() ? 40000 : 8000) : (id(nfcc).tag_emulation_enabled() ? 2000 : 1000));
+            id(nfcc).set_tag_ttl(id(nfc_emu_grace) ? (id(nfc_listen_held)() ? 600000 : 8000) : (id(nfcc).tag_emulation_enabled() ? 2000 : 1000));
           }
           // The driver reads/writes only Type 2 and Mifare Classic
           bool unsupported = tag.get_tag_type() != nfc::NFC_FORUM_TYPE_2 &&
@@ -1230,6 +1230,11 @@ script:
             lambda: 'return id(nfc_post_mode) != 0;'
           then:
             - delay: 1500ms
+            # A purged resting tag may need longer to re-read
+            - wait_until:
+                condition:
+                  lambda: 'return !id(nfc_purging);'
+                timeout: 3s
             - script.execute: nfc_purge_stop
             - if:
                 condition:
@@ -1389,7 +1394,7 @@ script:
             id(nfcc).set_polling_off();
           }
           // Read+emulate discovery cycles take 760ms
-          if (!id(nfc_purging)) id(nfcc).set_tag_ttl(id(nfc_emu_grace) ? (id(nfc_listen_held)() ? 40000 : 8000) : (id(nfcc).tag_emulation_enabled() ? 2000 : 1000));
+          if (!id(nfc_purging)) id(nfcc).set_tag_ttl(id(nfc_emu_grace) ? (id(nfc_listen_held)() ? 600000 : 8000) : (id(nfcc).tag_emulation_enabled() ? 2000 : 1000));
 
   # A polling field keeps a phone in card mode; go quiet so it reads us
   - id: emu_phone_pause
@@ -1422,7 +1427,8 @@ script:
       - wait_until:
           condition:
             lambda: 'return !id(nfc_listen_held)();'
-          timeout: 30s
+          # Only a wedged NFCC holds this long
+          timeout: 10min
       # Two discovery cycles re-stamp resting tags before the normal TTL
       - delay: 1500ms
       - lambda: 'id(nfc_emu_grace) = false;'
@@ -1448,7 +1454,7 @@ script:
           then:
             - lambda: |-
                 id(nfc_purging) = false;
-                id(nfcc).set_tag_ttl(id(nfc_emu_grace) ? (id(nfc_listen_held)() ? 40000 : 8000) : (id(nfcc).tag_emulation_enabled() ? 2000 : 1000));
+                id(nfcc).set_tag_ttl(id(nfc_emu_grace) ? (id(nfc_listen_held)() ? 600000 : 8000) : (id(nfcc).tag_emulation_enabled() ? 2000 : 1000));
             # Purged tag never came back; report its removal
             - if:
                 condition:
