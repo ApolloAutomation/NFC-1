@@ -396,6 +396,19 @@ pn7160_i2c:
                   - event.trigger:
                       id: nfc_event
                       event_type: write_verified
+                  # Named tag written; empty the box if unchanged
+                  - if:
+                      condition:
+                        lambda: 'return !id(nfc_tag_id_payload).empty() && id(nfc_tag_id_payload) == id(nfc_expected);'
+                      then:
+                        - if:
+                            condition:
+                              lambda: 'return std::string(nfc::HA_TAG_ID_PREFIX) + id(nfc_tag_slug)(id(new_tag_id).state) == id(nfc_tag_id_payload);'
+                            then:
+                              - text.set:
+                                  id: new_tag_id
+                                  value: ""
+                        - lambda: 'id(nfc_tag_id_payload).clear();'
                 else:
                   - text_sensor.template.publish:
                       id: nfc_last_result
@@ -405,15 +418,6 @@ pn7160_i2c:
                       event_type: write_mismatch
                   - script.execute: feedback_fail
             # Register a freshly written HA tag right away
-                  # A named tag was written; empty the box
-                  - if:
-                      condition:
-                        lambda: 'return !id(nfc_tag_id_payload).empty() && id(nfc_tag_id_payload) == id(nfc_expected);'
-                      then:
-                        - lambda: 'id(nfc_tag_id_payload).clear();'
-                        - text.set:
-                            id: new_tag_id
-                            value: ""
             - homeassistant.tag_scanned: !lambda 'return id(nfc_report_id);'
       # Verification read after clean / format: pass when no payload remains
       - if:
@@ -699,13 +703,28 @@ button:
       - lambda: |-
           std::string slug = id(nfc_tag_slug)(id(new_tag_id).state);
           id(nfc_tag_id_payload) = slug.empty() ? std::string() : std::string(nfc::HA_TAG_ID_PREFIX) + slug;
-      - script.execute:
-          id: nfc_write
-          # New Tag ID if set, else a random ID
-          payload: !lambda |-
-            if (!id(nfc_tag_id_payload).empty()) return id(nfc_tag_id_payload);
-            return nfc::get_random_ha_tag_ndef();
-          is_text: false
+      # Typed text with no usable characters: refuse, not random
+      - if:
+          condition:
+            lambda: |-
+              const auto &t = id(new_tag_id).state;
+              return id(nfc_tag_id_payload).empty() && t.find_first_not_of(" \t\r\n") != std::string::npos;
+          then:
+            - text_sensor.template.publish:
+                id: nfc_last_result
+                state: "Write refused: New Tag ID needs letters a-z or numbers"
+            - event.trigger:
+                id: nfc_event
+                event_type: write_failed
+            - script.execute: feedback_fail
+          else:
+            - script.execute:
+                id: nfc_write
+                # New Tag ID if set, else a random ID
+                payload: !lambda |-
+                  if (!id(nfc_tag_id_payload).empty()) return id(nfc_tag_id_payload);
+                  return nfc::get_random_ha_tag_ndef();
+                is_text: false
 
   - platform: template
     name: "Clean Tag"
@@ -837,7 +856,7 @@ text:
     on_value:
       - if:
           condition:
-            lambda: 'return id(nfc_tag_slug)(x) != x;'
+            lambda: 'std::string t = id(nfc_tag_slug)(x); return !t.empty() && t != x;'
           then:
             - script.execute:
                 id: url_display_fix
